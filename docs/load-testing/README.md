@@ -9,8 +9,8 @@ The risk is amplified by 1,300 x 50 = **65,000 individual autosaves**, plus sess
 ## What the PR protects
 
 - Each autosave/clear acquires a lock on its own parent submission row **before** changing answer rows; final submission acquires the same lock **before** reading/scoring answers. This prevents the SQL/Hibernate race that could otherwise overwrite or allow late answers.
-- Answer saves and clears remain idempotent; failed requests should be retried by the browser and final submissions include all currently selected answers.
-- Timed auto-submission sweeps only metadata, processes a maximum of 100 overdue papers each run, and executes each finalize in a separately locked transaction.
+- Autosave and final-submit retries are idempotent. Final submission includes each question, including blanks, and checks the stored choices before returning the receipt.
+- The deadline sweep reads only metadata and processes up to 100 overdue papers per run. Each attempt without a confirmed final answer set is held for review in its own locked transaction.
 - Free-tier defaults constrain Tomcat threads, Hikari connections and PDF rendering. Configure JVM heap separately in Render.
 - Real PostgreSQL integration regression covers the production SQL; H2 regressions cover 50 answers, duplicate submissions, invalid options, lock races and independent concurrent submissions.
 

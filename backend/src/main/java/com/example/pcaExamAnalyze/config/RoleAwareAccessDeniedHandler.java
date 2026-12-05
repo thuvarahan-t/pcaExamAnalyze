@@ -16,6 +16,7 @@ import org.springframework.web.servlet.FlashMap;
 import org.springframework.web.servlet.support.SessionFlashMapManager;
 
 import java.io.IOException;
+import java.util.regex.Pattern;
 
 /**
  * Replaces the raw Whitelabel 403 page: a logged-in user without access goes to the exam
@@ -23,11 +24,21 @@ import java.io.IOException;
  */
 @Component
 public class RoleAwareAccessDeniedHandler implements AccessDeniedHandler {
+    private static final Pattern EXAM_ANSWER_POST = Pattern.compile("/exam/session/[0-9]+/(?:answer|finish)");
     private final SessionFlashMapManager flashMaps = new SessionFlashMapManager();
 
     @Override
     public void handle(HttpServletRequest request, HttpServletResponse response,
                        AccessDeniedException accessDeniedException) throws IOException, ServletException {
+        String path = request.getRequestURI().substring(request.getContextPath().length());
+        if (accessDeniedException instanceof CsrfException && "POST".equals(request.getMethod())
+                && EXAM_ANSWER_POST.matcher(path).matches()) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            response.setContentType("application/json;charset=UTF-8");
+            response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+            response.getWriter().write("{\"status\":\"CSRF_EXPIRED\",\"message\":\"Refresh the exam session to send your answers.\"}");
+            return;
+        }
         String offerPath = request.getContextPath() + "/exam/packages";
         if (accessDeniedException instanceof CsrfException && "POST".equals(request.getMethod())
                 && request.getRequestURI().equals(request.getContextPath() + OfferFeedbackVoiceController.PATH)) {

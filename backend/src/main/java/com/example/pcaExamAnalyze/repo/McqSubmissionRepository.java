@@ -15,12 +15,14 @@ public interface McqSubmissionRepository extends JpaRepository<McqSubmission, Lo
 
     java.util.Optional<McqSubmission> findFirstByRegistrationIdIgnoreCaseOrderByCreatedAtDesc(String registrationId);
 
-    long countByExamId(Long examId);
+    @Query("select count(s) from McqSubmission s where s.exam.id = :examId "
+            + "and (s.finalSnapshotVerified is null or s.finalSnapshotVerified = true)")
+    long countByExamId(@Param("examId") Long examId);
 
     interface ExamCount { Long getExamId(); long getTotal(); }
 
     /** Submission count of every exam in one query (the exam list used one query per exam). */
-    @Query("select s.exam.id as examId, count(s) as total from McqSubmission s group by s.exam.id")
+    @Query("select s.exam.id as examId, count(s) as total from McqSubmission s where s.finalSnapshotVerified is null or s.finalSnapshotVerified = true group by s.exam.id")
     List<ExamCount> countAllByExam();
 
     /** Admin dashboard: papers submitted since a moment, per exam, counted in the database. */
@@ -72,9 +74,11 @@ public interface McqSubmissionRepository extends JpaRepository<McqSubmission, Lo
 
     /** Lightweight result dashboard query: cards need exam metadata, not every answer row. */
     @EntityGraph(attributePaths = {"exam"})
-    List<McqSubmission> findByRegistrationIdIgnoreCaseAndNicAndStatusOrderBySubmittedAtDesc(
-            String registrationId, String nic,
-            com.example.pcaExamAnalyze.domain.McqSubmissionStatus status);
+    @Query("select s from McqSubmission s where upper(s.registrationId) = upper(:registrationId) and s.nic = :nic "
+            + "and (s.status = com.example.pcaExamAnalyze.domain.McqSubmissionStatus.SUBMITTED or s.finalSnapshotVerified = false) "
+            + "order by coalesce(s.submittedAt, s.updatedAt) desc")
+    List<McqSubmission> findStudentOutcomeRows(@Param("registrationId") String registrationId,
+                                               @Param("nic") String nic);
 
     @Query("select distinct s.exam.id from McqSubmission s where upper(s.registrationId) = upper(:registrationId) and s.nic = :nic and s.status = com.example.pcaExamAnalyze.domain.McqSubmissionStatus.SUBMITTED")
     Set<Long> findSubmittedExamIds(@Param("registrationId") String registrationId, @Param("nic") String nic);
@@ -97,6 +101,10 @@ public interface McqSubmissionRepository extends JpaRepository<McqSubmission, Lo
     @Query("select s from McqSubmission s where s.id = :id")
     java.util.Optional<McqSubmission> findByIdForUpdate(@Param("id") Long id);
 
+    @Query(value = "select question_number, selected_option from mcq_submission_answers where submission_id = :submissionId",
+            nativeQuery = true)
+    List<Object[]> readPersistedAnswers(@Param("submissionId") Long submissionId);
+
     /** Cheap scheduler projection: avoid loading 1,300+ managed submissions and answer maps. */
     interface TimedPaperCandidate {
         Long getId();
@@ -106,13 +114,13 @@ public interface McqSubmissionRepository extends JpaRepository<McqSubmission, Lo
 
     @Query("select s.id as id, s.startedAt as startedAt, e.durationMinutes as durationMinutes " +
            "from McqSubmission s join s.exam e where s.status = com.example.pcaExamAnalyze.domain.McqSubmissionStatus.IN_PROGRESS " +
-           "and s.startedAt is not null and e.durationMinutes is not null and e.durationMinutes > 0 order by s.id")
+           "and s.finalSnapshotVerified is null and s.startedAt is not null and e.durationMinutes is not null and e.durationMinutes > 0 order by s.id")
     List<TimedPaperCandidate> findTimedPaperCandidates();
 
     /** In-progress papers of exams with a time limit; the caller checks which are past their deadline. */
     @EntityGraph(attributePaths = {"exam"})
     @Query("select s from McqSubmission s where s.status = com.example.pcaExamAnalyze.domain.McqSubmissionStatus.IN_PROGRESS "
-            + "and s.exam.durationMinutes is not null and s.exam.durationMinutes > 0 and s.startedAt is not null")
+            + "and s.finalSnapshotVerified is null and s.exam.durationMinutes is not null and s.exam.durationMinutes > 0 and s.startedAt is not null")
     List<McqSubmission> findTimedInProgress();
 
 }

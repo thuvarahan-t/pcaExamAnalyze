@@ -90,7 +90,8 @@ public class ExamReportService {
         McqExam exam = exams.findById(examId).orElseThrow(() -> new IllegalArgumentException("Exam not found"));
         int total = exam.getTotalQuestions();
         int options = exam.getOptionsPerQuestion();
-        List<McqSubmission> all = submissions.findByExamIdOrderByCreatedAtDesc(examId);
+        List<McqSubmission> all = submissions.findByExamIdOrderByCreatedAtDesc(examId).stream()
+                .filter(submission -> !submission.isNeedsReview()).toList();
         List<McqSubmission> done = all.stream().filter(s -> s.getStatus() == McqSubmissionStatus.SUBMITTED).toList();
         int inProgress = all.size() - done.size();
 

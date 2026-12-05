@@ -11,6 +11,7 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockHttpSession;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.web.servlet.mvc.support.RedirectAttributesModelMap;
 
 import java.util.*;
@@ -93,36 +94,32 @@ class StudentAnswerControllerContractTest {
         assertEquals(HttpStatus.CONFLICT, controller.saveAnswers(11L, Map.of("q1","1"), session).getStatusCode());
     }
 
-    @Test void finalSubmitReturnsDurableCountAndPreservesClientRedirectContract() {
-        when(students.finish(eq(11L), any(), anyMap(), anyMap(), eq(2)))
-                .thenReturn(new McqStudentExamService.SubmitResult("coverage-exam", 2));
-        var response = controller.finishExam(11L,
-                Map.of("q1","1","q2","2","t1","30","expected","2","unknown","3"),session);
-        assertEquals(HttpStatus.OK, response.getStatusCode());
-        @SuppressWarnings("unchecked")
-        var body = (Map<String, Object>) response.getBody();
-        assertEquals("SUBMITTED", body.get("status"));
-        assertEquals(2, body.get("saved"));
-        assertEquals("/exam/p/coverage-exam/result", body.get("redirect"));
-        verify(students).finish(eq(11L), any(), eq(Map.of(1,1,2,2)), eq(Map.of(1,30)), eq(2));
+    @Test void duplicateSnapshotQuestionIsRejectedWithoutCallingTheService() {
+        var snapshot = new LinkedMultiValueMap<String, String>();
+        snapshot.add("snapshot", "1");
+        snapshot.add("q1", "1");
+        snapshot.add("q1", "2");
+        assertEquals(422, controller.finishExam(11L, snapshot, session).getStatusCode().value());
+        verifyNoInteractions(students);
     }
 
     @Test void finalSubmitReturnsConflictAndBadRequestWithoutClaimingSuccess() {
+        var snapshot = new LinkedMultiValueMap<String, String>();
+        snapshot.add("snapshot", "1");
+        snapshot.add("q1", "1");
         when(students.finish(eq(11L), any(), anyMap(), anyMap(), anyInt()))
                 .thenThrow(new ObjectOptimisticLockingFailureException(McqSubmission.class, 11L))
-                .thenThrow(new IllegalStateException("Student record missing"));
-        assertEquals(HttpStatus.CONFLICT, controller.finishExam(11L, Map.of("q1","1"), session).getStatusCode());
-        assertEquals(HttpStatus.BAD_REQUEST, controller.finishExam(11L, Map.of("q1","1"), session).getStatusCode());
+                .thenThrow(new IllegalArgumentException("Invalid final snapshot"));
+        assertEquals(HttpStatus.CONFLICT, controller.finishExam(11L, snapshot, session).getStatusCode());
+        assertEquals(422, controller.finishExam(11L, snapshot, session).getStatusCode().value());
     }
 
-    @Test void legacyFormSubmitRetriesOptimisticConflictBeforeRedirecting() {
-        when(students.submit(eq(11L), any(), anyMap(), anyMap()))
-                .thenThrow(new ObjectOptimisticLockingFailureException(McqSubmission.class, 11L))
-                .thenReturn("coverage-exam");
-        var redirect = controller.submitExam(11L, Map.of("answersSent","1","q1","1","t1","10"),
-                session, new RedirectAttributesModelMap());
-        assertEquals("redirect:/exam/p/coverage-exam/result", redirect);
-        verify(students, times(2)).submit(eq(11L), any(), eq(Map.of(1,1)), eq(Map.of(1,10)));
+    @Test void legacyFormDoesNotAcknowledgeMissingSnapshot() {
+        var incomplete = new LinkedMultiValueMap<String, String>();
+        incomplete.add("q1", "1");
+        var redirect = controller.submitExam(11L, incomplete, session, new RedirectAttributesModelMap());
+        assertEquals("redirect:/exam/session/11", redirect);
+        verifyNoInteractions(students);
     }
 
     @Test void clearDetailsInvalidatesSavedIdentityAndBrowserCookie() {

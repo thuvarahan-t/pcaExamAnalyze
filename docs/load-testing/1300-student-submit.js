@@ -78,12 +78,15 @@ export default function () {
     });
     if (r.status !== 200) allSaved = false;
   }
-  const answers = { _csrf: token, expected: '50' };
+  const answers = { _csrf: token, snapshot: '1' };
   for (let question = 1; question <= 50; question++) answers['q' + question] = '1';
   const finished = post('/exam/session/' + submissionId + '/finish', answers);
   let payload = {};
   try { payload = finished.json(); } catch (_) {}
-  const durable = finished.status === 200 && payload.status === 'SUBMITTED' && payload.saved === 50;
+  const confirmed = payload.answers || {};
+  const durable = finished.status === 200 && payload.status === 'SUBMITTED' && payload.saved === 50 &&
+    Object.keys(confirmed).length === 50 &&
+    Object.entries(confirmed).every(([question, option]) => option === Number(answers['q' + question]));
   check(finished, {
     'all 50 answers durable at submit': () => durable,
     'individual autosaves accepted': () => allSaved,
