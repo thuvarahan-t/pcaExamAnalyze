@@ -13,7 +13,12 @@
   var saveState = document.getElementById("saveState");
   var timer = document.getElementById("examTimer");
   var storageKey = "pca-mcq-session-" + submission;
+  var endpoint = "/exam/session/" + submission;
+  var finalKey = "pca-mcq-final-" + submission;
+  var finalSnapshot = readFinalSnapshot();
   var submitting = false;
+  var submitClosed = false;
+  var refreshInFlight = null;
 
   var paperDialog = document.getElementById("paperPreviewDialog");
   var paperOpen = document.getElementById("paperPreviewOpen");
@@ -34,6 +39,47 @@
       answers[input.name.substring(1)] = Number(input.value);
     });
     return answers;
+  }
+
+  function readFinalSnapshot() {
+    try {
+      var snapshot = JSON.parse(localStorage.getItem(finalKey) || "null");
+      if (!snapshot || !snapshot.answers || Object.keys(snapshot.answers).length !== total) return null;
+      for (var question = 1; question <= total; question++) {
+        var answer = snapshot.answers[question];
+        if (answer !== null && (!Number.isInteger(answer) || answer < 1)) return null;
+      }
+      return snapshot;
+    } catch (error) { return null; }
+  }
+
+  function captureFinalSnapshot() {
+    var selected = current();
+    var answers = {};
+    for (var question = 1; question <= total; question++) {
+      answers[question] = selected[question] == null ? null : selected[question];
+    }
+    var times = typeof window.PcaExamExtras === "function" ? window.PcaExamExtras() : null;
+    return { answers: answers, times: times };
+  }
+
+  function answersMatch(expected, saved) {
+    if (!saved || typeof saved !== "object" || Object.keys(saved).length !== total) return false;
+    return Object.keys(expected).every(function (question) {
+      return Object.prototype.hasOwnProperty.call(saved, question) && expected[question] === saved[question];
+    });
+  }
+
+  function clearConfirmedDraft() {
+    var stored = readFinalSnapshot();
+    if (!stored || !answersMatch(finalSnapshot.answers, stored.answers)) return;
+    try {
+      [storageKey, pendingKey, finalKey].forEach(function (key) { localStorage.removeItem(key); });
+    } catch (error) { /* The server already confirmed the submission. */ }
+  }
+
+  function lockAnswers() {
+    sheet.querySelectorAll("input").forEach(function (input) { input.disabled = true; });
   }
 
   function update() {
@@ -76,29 +122,56 @@
   function pendingCount() { return Object.keys(pending).length; }
 
   function showSaveState() {
-    if (submitting) return;
+    if (finalSnapshot || submitting) return;
     var count = pendingCount();
     saveState.classList.toggle("save-warn", count > 0 || rejectedCount > 0);
-    if (count > 0) {
+    if (rejectedCount > 0) {
+      saveState.innerHTML = '<i class="bi bi-exclamation-triangle"></i> Some answers were not accepted by autosave';
+    } else if (count > 0) {
       saveState.innerHTML = '<i class="bi bi-cloud-slash"></i> ' + count + (count === 1 ? " answer" : " answers") +
         ' not saved yet' + (retryTimer || flushing ? " - saving..." : " - check your connection");
-    } else if (rejectedCount > 0) {
-      saveState.innerHTML = '<i class="bi bi-exclamation-triangle"></i> Some answers were not accepted (time may be over)';
     } else {
       saveState.innerHTML = '<i class="bi bi-cloud-check"></i> Saved';
     }
+  }
+
+  function refreshCsrf() {
+    if (!refreshInFlight) {
+      refreshInFlight = fetch(endpoint + "/csrf", {
+        cache: "no-store",
+        headers: { "Accept": "application/json" }
+      }).then(function (response) {
+        if (response.status >= 500 || response.status === 429) throw new Error("Could not refresh the exam session");
+        if (!response.ok) return false;
+        return response.json().then(function (credentials) {
+          if (typeof credentials.parameterName !== "string" || typeof credentials.token !== "string") return false;
+          csrf = { name: credentials.parameterName, value: credentials.token };
+          return true;
+        });
+      }).finally(function () { refreshInFlight = null; });
+    }
+    return refreshInFlight;
+  }
+
+  function answerRequest(data, mayRefresh) {
+    if (csrf) data.set(csrf.name, csrf.value);
+    return fetch(endpoint + "/answer", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: data.toString()
+    }).then(function (response) {
+      if (response.status !== 403 || !mayRefresh || finalSnapshot) return response;
+      return refreshCsrf().then(function (refreshed) {
+        return refreshed && !finalSnapshot ? answerRequest(data, false) : response;
+      });
+    });
   }
 
   function singleAnswerRequest(question, option) {
     var data = new URLSearchParams();
     data.append("question", String(question));
     if (option == null) data.append("clear", "true"); else data.append("option", String(option));
-    if (csrf) data.append(csrf.name, csrf.value);
-    return fetch("/exam/session/" + submission + "/answer", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: data.toString()
-    });
+    return answerRequest(data, true);
   }
 
   function scheduleRetry() {
@@ -110,7 +183,7 @@
   }
 
   function flush() {
-    if (flushing) return;
+    if (flushing || finalSnapshot || rejectedCount > 0) return;
     var keys = Object.keys(pending);
     if (!keys.length) { showSaveState(); return; }
     window.clearTimeout(retryTimer);
@@ -120,9 +193,14 @@
     var entry = pending[question];
     showSaveState();
     singleAnswerRequest(question, entry.o).then(function (response) {
-      // 200 = stored. 422 = definitive refusal (paper closed / invalid): retrying cannot help.
-      if (response.status !== 200 && response.status !== 422) throw new Error("status " + response.status);
-      if (response.status === 422) rejectedCount++;
+      if (response.status === 422) {
+        rejectedCount++;
+        flushing = false;
+        showSaveState();
+        return;
+      }
+      if (response.status !== 200) throw new Error("status " + response.status);
+      if (finalSnapshot) { flushing = false; return; }
       // Remove only if the student has not changed this question while the request was in flight.
       if (pending[question] && pending[question].v === entry.v) {
         delete pending[question];
@@ -133,7 +211,7 @@
       flush();
     }).catch(function () {
       flushing = false;
-      scheduleRetry();
+      if (!finalSnapshot) scheduleRetry();
     });
   }
 
@@ -145,7 +223,11 @@
     flush();
   }
 
-  window.addEventListener("online", function () { retryStep = 0; flush(); });
+  window.addEventListener("online", function () {
+    if (finalSnapshot) { submitNow(false); return; }
+    retryStep = 0;
+    flush();
+  });
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible" && pendingCount()) { retryStep = 0; flush(); }
   });
@@ -158,7 +240,7 @@
   var timesInFlight = false;
 
   function syncTimes(force) {
-    if (submitting || timesInFlight || typeof window.PcaExamExtras !== "function") return;
+    if (finalSnapshot || submitting || timesInFlight || typeof window.PcaExamExtras !== "function") return;
     if (!force && (Date.now() - lastTimesSync < TIMES_INTERVAL_MS || pendingCount() > 0 || flushing)) return;
     var extras = window.PcaExamExtras();
     if (!extras || !Object.keys(extras).length) return;
@@ -174,7 +256,7 @@
     }).catch(function () { /* Best effort. */ }).then(function () { timesInFlight = false; });
   }
 
-  function showSubmissionLoader(answerCount, timeUp) {
+  function showSubmissionLoader(timeUp) {
     var tips = [
       "Stay calm - your marked answers are being secured.",
       "A careful final review is more valuable than a rushed change.",
@@ -209,11 +291,6 @@
       });
     }, 2400);
     return {
-      update: function (saved, count) {
-        var safeCount = Math.max(1, count || answerCount || 1);
-        progress.textContent = "Saving answer " + saved + " of " + (count || answerCount) + "...";
-        fill.style.width = Math.min(96, Math.round(saved * 96 / safeCount)) + "%";
-      },
       message: function (text) {
         progress.textContent = text;
       },
@@ -229,111 +306,144 @@
     };
   }
 
-  try {
-    // Re-apply answers that were never confirmed (page reload / lost connection), then send them.
-    var local = JSON.parse(localStorage.getItem(storageKey) || "{}");
-    Object.keys(local).forEach(function (question) {
-      var input = document.getElementById("q" + question + "o" + local[question]);
-      if (input && !input.checked) {
-        input.checked = true;
-        if (!pending[question]) {
+  if (finalSnapshot) {
+    sheet.querySelectorAll('input[type="radio"]').forEach(function (input) {
+      input.checked = finalSnapshot.answers[input.name.substring(1)] === Number(input.value);
+    });
+    lockAnswers();
+  } else {
+    try {
+      // Older drafts can still contain a choice that was never added to the autosave queue.
+      var local = JSON.parse(localStorage.getItem(storageKey) || "{}");
+      Object.keys(local).forEach(function (question) {
+        if (Object.prototype.hasOwnProperty.call(pending, question)) return;
+        var input = document.getElementById("q" + question + "o" + local[question]);
+        if (input && !input.checked) {
+          input.checked = true;
           versionCounter++;
           pending[question] = { o: Number(local[question]), v: versionCounter };
         }
-      }
-    });
-    Object.keys(pending).forEach(function (question) {
-      if (pending[question].o == null) return;
-      var input = document.getElementById("q" + question + "o" + pending[question].o);
-      if (input && !input.checked) input.checked = true;
-    });
-    savePending();
-  } catch (error) { /* Ignore invalid local cache. */ }
+      });
+      sheet.querySelectorAll('input[type="radio"]').forEach(function (input) {
+        var entry = pending[input.name.substring(1)];
+        if (entry) input.checked = entry.o === Number(input.value);
+      });
+      Object.values(pending).forEach(function (entry) {
+        versionCounter = Math.max(versionCounter, Number(entry.v) || 0);
+      });
+      savePending();
+    } catch (error) { /* Ignore invalid local cache. */ }
+  }
 
   sheet.addEventListener("change", function (event) {
-    if (!event.target.matches('input[type="radio"]')) return;
+    if (finalSnapshot || !event.target.matches('input[type="radio"]')) return;
     localSave();
     update();
     enqueue(event.target.name.substring(1), event.target.checked ? Number(event.target.value) : null);
   });
 
-  function finishRequest(answers, expected) {
+  function finishRequest(snapshot, mayRefresh) {
     var data = new URLSearchParams();
-    Object.keys(answers).forEach(function (question) { data.append("q" + question, String(answers[question])); });
-    var extras = typeof window.PcaExamExtras === "function" ? window.PcaExamExtras() : null;
-    if (extras) Object.keys(extras).forEach(function (key) { data.append(key, String(extras[key])); });
-    data.append("expected", String(expected));
-    if (csrf) data.append(csrf.name, csrf.value);
-    return fetch("/exam/session/" + submission + "/finish", {
+    data.set("snapshot", "1");
+    Object.keys(snapshot.answers).forEach(function (question) {
+      var answer = snapshot.answers[question];
+      data.set("q" + question, answer == null ? "" : String(answer));
+    });
+    if (snapshot.times) {
+      Object.keys(snapshot.times).forEach(function (key) { data.set(key, String(snapshot.times[key])); });
+    }
+    if (csrf) data.set(csrf.name, csrf.value);
+    return fetch(endpoint + "/finish", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
-      body: data.toString()
+      body: data.toString(),
+      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined
     }).then(function (response) {
-      return response.text().then(function (bodyText) {
-        var json = {};
-        try { json = bodyText ? JSON.parse(bodyText) : {}; } catch (error) { /* Not JSON (e.g. a proxy error page). */ }
-        return { status: response.status, json: json };
+      if (response.status === 403 && mayRefresh) {
+        return refreshCsrf().then(function (refreshed) {
+          return refreshed ? finishRequest(snapshot, false) : { status: 403, json: {} };
+        });
+      }
+      return response.json().catch(function () { return {}; }).then(function (json) {
+        return { status: response.status, json: json || {} };
       });
     });
   }
 
-  /**
-   * Submits through fetch so failures are visible and retried. The request carries every answer and the
-   * count the page expects; the server answers with how many it stored. A shortfall or a network error
-   * re-sends automatically (the call is idempotent). The local backup is kept until the result page loads.
-   */
   function submitNow(auto) {
-    if (submitting) return;
+    if (submitting || submitClosed) return;
+    if (!finalSnapshot) {
+      var candidate = captureFinalSnapshot();
+      var otherTab = readFinalSnapshot();
+      if (otherTab && !answersMatch(candidate.answers, otherTab.answers)) {
+        saveState.textContent = "This paper is already pending in another tab. Continue there to confirm its answers.";
+        return;
+      }
+      finalSnapshot = otherTab || candidate;
+      try { localStorage.setItem(finalKey, JSON.stringify(finalSnapshot)); }
+      catch (error) { /* In this tab we can still submit and retry the frozen choices. */ }
+    }
+    window.clearTimeout(retryTimer);
+    retryTimer = null;
+    lockAnswers();
+
     var submitButton = form.querySelector(".submit-button");
-    var originalButton = submitButton.innerHTML;
+    var loader = showSubmissionLoader(auto);
     submitting = true;
-    var loader = showSubmissionLoader(Object.keys(current()).length, auto);
     submitButton.disabled = true;
-    submitButton.innerHTML = 'Saving &amp; submitting... <i class="bi bi-cloud-arrow-up-fill"></i>';
-    saveState.innerHTML = '<i class="bi bi-cloud-arrow-up"></i> Saving final answers...';
+    submitButton.textContent = "Verifying answers…";
+    saveState.textContent = "Checking that the server saved your final answers…";
 
     var attempts = 0;
-    var MAX_ATTEMPTS = 12;
 
-    function giveUp() {
+    function stop(message, terminal) {
       loader.close();
       submitting = false;
-      submitButton.disabled = false;
-      submitButton.innerHTML = originalButton;
-      saveState.className = (saveState.className + " save-warn").trim();
-      saveState.innerHTML = '<i class="bi bi-wifi-off"></i> Could not confirm your answers were saved - check your connection and press Submit again';
+      submitClosed = terminal;
+      submitButton.disabled = terminal;
+      submitButton.textContent = terminal ? "Submission needs review" : "Retry submission";
+      saveState.classList.add("save-warn");
+      saveState.textContent = message;
     }
 
     function retry(message) {
       attempts++;
-      if (attempts >= MAX_ATTEMPTS) { giveUp(); return; }
+      if (attempts >= 25) {
+        stop("Submission not confirmed. Keep this tab open and retry when the connection returns.", false);
+        return;
+      }
       loader.message(message);
-      window.setTimeout(attempt, BACKOFF[Math.min(attempts - 1, BACKOFF.length - 1)]);
+      saveState.textContent = "Pending confirmation. Keep this tab open.";
+      var delay = BACKOFF[Math.min(attempts - 1, BACKOFF.length - 1)] + Math.floor(Math.random() * 1000);
+      window.setTimeout(attempt, delay);
     }
 
     function attempt() {
-      var answers = current();
-      var expected = Object.keys(answers).length;
-      loader.message("Saving " + expected + " answers...");
-      finishRequest(answers, expected).then(function (result) {
-        if (result.status === 200 && result.json && typeof result.json.saved === "number") {
-          if (result.json.saved >= expected) {
-            loader.finishing();
-            window.location.href = result.json.redirect;
-            return;
-          }
-          retry("Only " + result.json.saved + " of " + expected + " answers confirmed - sending again...");
+      finishRequest(finalSnapshot, true).then(function (result) {
+        var response = result.json;
+        if (result.status === 200 && response.status === "SUBMITTED" &&
+            answersMatch(finalSnapshot.answers, response.answers) &&
+            typeof response.redirect === "string" && response.redirect.startsWith("/exam/p/")) {
+          clearConfirmedDraft();
+          loader.finishing();
+          window.location.href = response.redirect;
           return;
         }
-        if (result.status === 400 && result.json && result.json.message) {
-          // Definitive refusal (e.g. the saved student details are gone): retrying cannot help.
-          giveUp();
-          saveState.innerHTML = '<i class="bi bi-exclamation-triangle"></i> ' + result.json.message;
+        if (response.status === "NEEDS_REVIEW" || response.status === "CONFLICT" || response.status === "CLOSED") {
+          stop(response.message || "The server could not verify this answer set. Keep this tab open and contact your teacher.", true);
           return;
         }
-        retry("Connection problem - retrying...");
+        if (result.status === 400 || result.status === 422) {
+          stop(response.message || "The server could not accept this answer set. Keep this tab open and contact your teacher.", false);
+          return;
+        }
+        if (result.status === 403) {
+          stop("Your session could not be restored. Keep this tab open and retry after accessing your exam details again.", false);
+          return;
+        }
+        retry(result.status === 200 ? "The server has not confirmed every choice. Checking again…" : "Connection interrupted. Retrying…");
       }).catch(function () {
-        retry("Connection problem - retrying...");
+        retry("Connection interrupted. Retrying…");
       });
     }
 
@@ -342,12 +452,13 @@
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
-    if (submitting) return;
+    if (submitting || submitClosed) return;
+    if (finalSnapshot) { submitNow(false); return; }
 
     var answered = Object.keys(current()).length;
     window.PcaDialog.confirm(
       "You answered " + answered + " of " + total + " questions. " + (total - answered) +
-      " questions are unanswered. Your saved answers will be submitted as final.",
+      " questions are unanswered. Your paper is final once the server confirms these choices.",
       { title: "Submit your paper?", acceptText: "Submit Paper" }
     ).then(function (approved) {
       if (approved) submitNow(false);
@@ -365,8 +476,9 @@
     timer.classList.toggle("warning", remaining <= 600 && remaining > 120);
     timer.classList.toggle("danger", remaining <= 120);
     if (remaining <= 0) {
-      sheet.querySelectorAll("input").forEach(function (input) { input.disabled = true; });
-      saveState.textContent = "Time is up - submitting your paper";
+      if (finalSnapshot) return;
+      lockAnswers();
+      saveState.textContent = "Time is up. Verifying your final answers…";
       // Close any open dialog (e.g. the submit confirmation) and submit automatically.
       document.querySelectorAll(".pca-dialog-overlay").forEach(function (overlay) { overlay.remove(); });
       // Spread the end-of-exam submit spike: each browser waits a random 0-3 s (answers are already locked).
@@ -379,10 +491,14 @@
 
   window.PcaExamSession = {
     save: function () { syncTimes(false); },
-    isSubmitting: function () { return submitting; }
+    isSubmitting: function () { return submitting || finalSnapshot !== null; }
   };
 
   update();
-  flush();
+  if (finalSnapshot) window.setTimeout(function () { submitNow(false); }, 0);
+  else {
+    form.querySelector(".submit-button").disabled = false;
+    flush();
+  }
   tick();
 })();

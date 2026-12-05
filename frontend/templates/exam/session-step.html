@@ -4,7 +4,7 @@
     <div class="step-title"><strong th:text="${workspace.examName}"></strong><a th:href="@{/exam/p/{slug}(slug=${workspace.slug})}"><i class="bi bi-arrow-left"></i> Paper details</a></div>
     <div class="progress-block"><div class="progress-copy"><span id="progressCopy" th:text="|${workspace.answers.size()} of ${workspace.totalQuestions} answered|"></span><span id="progressPercent" th:text="|${workspace.answers.size() * 100 / workspace.totalQuestions}%|"></span></div><div class="progress-track"><div class="progress-fill" id="progressFill" th:style="|width:${workspace.answers.size() * 100 / workspace.totalQuestions}%|"></div></div></div>
     <div class="timer" id="examTimer"><i class="bi bi-clock-fill"></i><span id="timerText" th:text="${workspace.remainingSeconds < 0 ? 'No limit' : '--:--'}"></span></div>
-    <form class="step-submit" id="submitForm" th:action="@{/exam/session/{id}/submit(id=${workspace.submissionId})}" method="post"><button class="submit-button" type="submit"><span>Submit</span> <i class="bi bi-send-check-fill"></i></button></form>
+    <form class="step-submit" id="submitForm" th:action="@{/exam/session/{id}/submit(id=${workspace.submissionId})}" method="post"><button class="submit-button" type="submit" disabled><span>Submit</span> <i class="bi bi-send-check-fill"></i></button></form><noscript><p role="alert">Enable JavaScript to save and submit this exam.</p></noscript>
   </div>
 </header>
 <div class="alert step-alert" th:if="${examError}" th:text="${examError}"></div>
@@ -46,4 +46,4 @@
   <div class="sub-lightbox-head"><strong id="subLightboxTitle">Supporting image</strong><div><button type="button" id="subPrev" aria-label="Previous image"><i class="bi bi-chevron-left"></i></button><button type="button" id="subNext" aria-label="Next image"><i class="bi bi-chevron-right"></i></button><button type="button" id="subClose" aria-label="Close"><i class="bi bi-x-lg"></i></button></div></div>
   <div class="step-viewer sub-lightbox-viewer"><img alt="Supporting image" draggable="false"><div class="zoom-tools" role="group" aria-label="Image zoom"><button type="button" data-zoom="in" aria-label="Zoom in"><i class="bi bi-plus-lg"></i></button><button type="button" data-zoom="out" aria-label="Zoom out"><i class="bi bi-dash-lg"></i></button><button type="button" data-zoom="reset" aria-label="Fit image"><i class="bi bi-arrows-angle-contract"></i></button></div><span class="zoom-level" aria-live="polite"></span></div>
 </dialog>
-<script th:src="@{/js/exam-dialog.js(v=2)}"></script><script th:src="@{/js/exam-session.js(v=15)}"></script><script th:src="@{/js/exam-zoom.js(v=4)}"></script><script th:src="@{/js/exam-step.js(v=8)}"></script></body></html>
+<script th:src="@{/js/exam-dialog.js(v=2)}"></script><script th:src="@{/js/exam-session.js(v=16)}"></script><script th:src="@{/js/exam-zoom.js(v=4)}"></script><script th:src="@{/js/exam-step.js(v=8)}"></script></body></html>
