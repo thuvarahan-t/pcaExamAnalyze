@@ -74,6 +74,19 @@ public class McqSubmission {
     @Column(nullable = false, length = 24)
     private McqSubmissionStatus status = McqSubmissionStatus.IN_PROGRESS;
 
+    // Null for active and historical attempts, false for a timed attempt held for review.
+    @Column(name = "final_snapshot_verified")
+    private Boolean finalSnapshotVerified;
+    private Integer finalSnapshotQuestionCount;
+
+    public boolean isNeedsReview() {
+        return Boolean.FALSE.equals(finalSnapshotVerified);
+    }
+
+    public String outcome() {
+        return isNeedsReview() ? "NEEDS_REVIEW" : status.name();
+    }
+
     private Instant startedAt;
     private Instant submittedAt;
     private Integer score;

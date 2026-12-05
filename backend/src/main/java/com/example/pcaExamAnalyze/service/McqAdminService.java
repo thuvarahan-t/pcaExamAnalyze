@@ -233,6 +233,7 @@ public class McqAdminService {
             int timed = 0;
             long totalSeconds = 0;
             for (McqSubmission submission : examSubmissions) {
+                if (submission.isNeedsReview()) continue;
                 Integer selected = submission.getAnswers().get(question);
                 if (selected != null || exam.isFreeMark(question)) answered++;
                 if (exam.isFreeMark(question) || selected != null && correctOptions.contains(selected)) correct++;
@@ -260,12 +261,13 @@ public class McqAdminService {
                 .orElseThrow(() -> new IllegalArgumentException("Submission not found"));
         McqExam exam = submission.getExam();
         Map<Integer, McqQuestionMeta> meta = exam.usesQuestionImages() ? questionImages.meta(exam.getId()) : Map.of();
+        boolean released = !submission.isNeedsReview() && exam.isResultsPublished();
         List<AnswerReview> answers = new ArrayList<>();
         for (int question = 1; question <= exam.getTotalQuestions(); question++) {
             Integer selected = submission.getAnswers().get(question);
-            List<Integer> correct = exam.isResultsPublished()
+            List<Integer> correct = released
                     ? new ArrayList<>(exam.correctOptions(question)) : List.of();
-            String state = exam.isResultsPublished() && exam.isFreeMark(question) ? "FREE_MARK" : selected == null ? "UNANSWERED"
+            String state = released && exam.isFreeMark(question) ? "FREE_MARK" : selected == null ? "UNANSWERED"
                     : correct.isEmpty() ? "ANSWERED" : correct.contains(selected) ? "CORRECT" : "INCORRECT";
             Integer seconds = exam.usesQuestionImages() ? submission.getQuestionTimes().get(question) : null;
             McqQuestionMeta m = meta.get(question);
@@ -276,9 +278,9 @@ public class McqAdminService {
         return new SubmissionDetail(submission.getId(), exam.getId(), exam.getName(), submission.getReceiptNumber(),
                 submission.getStudentName(), submission.getRegistrationId(), submission.getNic(), submission.getEmail(),
                 submission.getSchool(), submission.getBatch(), submission.getStream(), submission.getDistrict(),
-                format(submission.getStartedAt()), format(submission.getSubmittedAt()), submission.getStatus().name(),
+                format(submission.getStartedAt()), format(submission.getSubmittedAt()), submission.outcome(),
                 submission.getScore(), submission.getPercentage(), exam.getTotalQuestions(),
-                exam.isResultsPublished(), answers, exam.usesQuestionImages());
+                submission.getAnswers().size(), submission.isNeedsReview(), released, answers, exam.usesQuestionImages());
     }
 
     /** Unit names from the question's syllabus tags; older questions fall back to typed competencies. */
@@ -704,7 +706,7 @@ public class McqAdminService {
                     .append(csv(s.getStream())).append(',')
                     .append(csv(s.getDistrict())).append(',')
                     .append(csv(format(s.getSubmittedAt()))).append(',')
-                    .append(csv(s.getStatus().name())).append(',')
+                    .append(csv(s.outcome())).append(',')
                     .append(s.getScore() == null ? "" : s.getScore()).append("\r\n");
         }
         return csv.toString().getBytes(StandardCharsets.UTF_8);
@@ -742,7 +744,7 @@ public class McqAdminService {
         return new SubmissionRow(submission.getId(), submission.getReceiptNumber(), submission.getExam().getName(),
                 submission.getStudentName(), submission.getRegistrationId(), submission.getNic(),
                 submission.getEmail(), submission.getBatch(), submission.getSchool(), submission.getStream(),
-                submission.getDistrict(), format(submission.getSubmittedAt()), submission.getStatus().name(), score);
+                submission.getDistrict(), format(submission.getSubmittedAt()), submission.outcome(), score);
     }
 
     private String status(McqExam exam) {
@@ -866,7 +868,8 @@ public class McqAdminService {
                                    String registrationId, String nic, String email, String school, String batch,
                                    String stream, String district, String started, String submitted, String status,
                                    Integer score, Double percentage, Integer totalQuestions,
-                                   boolean resultsPublished, List<AnswerReview> answers, boolean imageSheet) {}
+                                   int answered, boolean needsReview, boolean resultsPublished,
+                                   List<AnswerReview> answers, boolean imageSheet) {}
     public record ExamRow(Long id, String slug, String name, String batches, String opens, String closes,
                           String resultRelease, long submissions, int keyCount, int totalQuestions,
                           String status, boolean resultsPublished, boolean manuallyClosed, String paperUrl,

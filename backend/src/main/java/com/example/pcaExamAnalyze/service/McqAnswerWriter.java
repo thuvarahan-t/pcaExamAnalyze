@@ -30,6 +30,7 @@ public class McqAnswerWriter {
                 FROM mcq_submissions s JOIN mcq_exams e ON e.id = s.exam_id
                 WHERE s.id = ?
                   AND s.status = 'IN_PROGRESS'
+                  AND s.final_snapshot_verified IS NULL
                   AND e.manual_close = false
                   AND ?::int BETWEEN 1 AND e.total_questions
                   AND ?::int BETWEEN 1 AND e.options_per_question
@@ -49,6 +50,7 @@ public class McqAnswerWriter {
                 WHERE s.id = ?
                   AND ?::int BETWEEN 1 AND e.total_questions
                   AND s.status = 'IN_PROGRESS'
+                  AND s.final_snapshot_verified IS NULL
                   AND e.manual_close = false
                   AND (e.duration_minutes IS NULL OR e.duration_minutes <= 0 OR s.started_at IS NULL
                        OR s.started_at + ((e.duration_minutes * 60 + ?) * INTERVAL '1 second') > now())
@@ -69,6 +71,7 @@ public class McqAnswerWriter {
                 FROM mcq_submissions s JOIN mcq_exams e ON e.id = s.exam_id
                 WHERE s.id = ?
                   AND s.status = 'IN_PROGRESS'
+                  AND s.final_snapshot_verified IS NULL
                   AND e.manual_close = false
                   AND ?::int BETWEEN 1 AND e.total_questions
                 FOR UPDATE OF s
@@ -174,13 +177,14 @@ public class McqAnswerWriter {
                     Long.class, submissionId).isEmpty()) return null;
             row = jdbc.queryForMap("""
                     SELECT s.status AS status, s.started_at AS started_at, e.duration_minutes AS minutes,
-                           e.total_questions AS total, e.options_per_question AS options
-                    FROM mcq_submissions s JOIN mcq_exams e ON e.id = s.exam_id WHERE s.id = ?
+                           e.total_questions AS total, e.options_per_question AS options, e.manual_close AS manual_close
+                    FROM mcq_submissions s JOIN mcq_exams e ON e.id = s.exam_id
+                    WHERE s.id = ? AND s.final_snapshot_verified IS NULL
                     """, submissionId);
         } catch (org.springframework.dao.EmptyResultDataAccessException missing) {
             return null;
         }
-        if (!"IN_PROGRESS".equals(row.get("status"))) return null;
+        if (!"IN_PROGRESS".equals(row.get("status")) || Boolean.TRUE.equals(row.get("manual_close"))) return null;
         if (question < 1 || question > ((Number) row.get("total")).intValue()) return null;
         if (option < 1 || option > ((Number) row.get("options")).intValue()) return null;
         Object minutes = row.get("minutes");

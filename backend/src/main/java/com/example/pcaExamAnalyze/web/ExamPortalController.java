@@ -9,6 +9,7 @@ import jakarta.servlet.http.HttpSession;
 import jakarta.validation.Valid;
 import org.springframework.stereotype.Controller;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.web.csrf.CsrfToken;
 import org.springframework.ui.Model;
 import org.springframework.validation.BindingResult;
 import org.springframework.beans.propertyeditors.StringTrimmerEditor;
@@ -24,9 +25,11 @@ import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.servlet.mvc.support.RedirectAttributes;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -358,7 +361,8 @@ public class ExamPortalController {
         if (details == null) return "redirect:/exam/details?returnTo=/exam/p/" + slug;
         try {
             var submission = studentExamService.startOrResume(slug, details);
-            if (submission.getStatus() == com.example.pcaExamAnalyze.domain.McqSubmissionStatus.SUBMITTED) {
+            if (submission.getStatus() == com.example.pcaExamAnalyze.domain.McqSubmissionStatus.SUBMITTED
+                    || submission.isNeedsReview()) {
                 return "redirect:/exam/p/" + slug + "/result";
             }
             return "redirect:/exam/session/" + submission.getId();
@@ -373,10 +377,9 @@ public class ExamPortalController {
                                 RedirectAttributes redirect) {
         try {
             var workspace = studentExamService.workspace(submissionId, savedDetails(session));
-            if (workspace.autoSubmitted()) {
-                redirect.addFlashAttribute("examError", "Your time was up, so your paper was submitted automatically.");
+            if ("SUBMITTED".equals(workspace.status()) || "NEEDS_REVIEW".equals(workspace.status())) {
+                return "redirect:/exam/p/" + workspace.slug() + "/result";
             }
-            if ("SUBMITTED".equals(workspace.status())) return "redirect:/exam/p/" + workspace.slug() + "/result";
             rememberOwnership(session, submissionId);
             model.addAttribute("workspace", workspace);
             model.addAttribute("questionNumbers", IntStream.rangeClosed(1, workspace.totalQuestions()).boxed().toList());
@@ -512,68 +515,92 @@ public class ExamPortalController {
         }
     }
 
-    /**
-     * Fetch-based submit: the page sends every answer plus how many it expects, and gets back how many were
-     * stored. Repeating the call is safe; the page re-sends automatically when the stored count is short.
-     */
+    @GetMapping("/exam/session/{submissionId}/csrf")
+    public ResponseEntity<?> refreshSubmissionToken(@PathVariable Long submissionId, HttpSession session,
+                                                     HttpServletRequest request) {
+        var details = savedDetails(session);
+        if (details == null || !ownsSubmission(session, submissionId, details)) {
+            return ResponseEntity.status(403).cacheControl(CacheControl.noStore())
+                    .body(Map.of("status", "SESSION_REQUIRED", "message", "Reopen the exam with your saved details."));
+        }
+        var csrf = (CsrfToken) request.getAttribute(CsrfToken.class.getName());
+        if (csrf == null) return ResponseEntity.status(503).cacheControl(CacheControl.noStore()).build();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(Map.of("parameterName", csrf.getParameterName(), "token", csrf.getToken()));
+    }
+
     @PostMapping("/exam/session/{submissionId}/finish")
     public ResponseEntity<?> finishExam(@PathVariable Long submissionId,
-                                        @RequestParam Map<String, String> parameters,
+                                        @RequestParam MultiValueMap<String, String> fields,
                                         HttpSession session) {
         try {
-            Map<Integer, Integer> answers = new java.util.LinkedHashMap<>();
-            Map<Integer, Integer> times = new java.util.LinkedHashMap<>();
-            for (var entry : parameters.entrySet()) {
-                String key = entry.getKey();
-                String value = entry.getValue();
-                if (key.matches("q\\d+") && value.matches("\\d{1,2}")) answers.put(Integer.parseInt(key.substring(1)), Integer.parseInt(value));
-                else if (key.matches("t\\d+") && value.matches("\\d{1,6}")) times.put(Integer.parseInt(key.substring(1)), Integer.parseInt(value));
+            var result = finishSnapshot(submissionId, fields, session);
+            if (result.status() != McqStudentExamService.FinishStatus.SUBMITTED) {
+                return ResponseEntity.status(409).cacheControl(CacheControl.noStore())
+                        .body(Map.of("status", result.status().name(), "saved", result.savedAnswers(),
+                                "message", finishMessage(result.status())));
             }
-            int expected = parameters.getOrDefault("expected", "").matches("\\d{1,3}")
-                    ? Integer.parseInt(parameters.get("expected")) : -1;
-            var result = studentExamService.finish(submissionId, savedDetails(session), answers, times, expected);
-            return ResponseEntity.ok(Map.of("status", "SUBMITTED", "saved", result.savedAnswers(),
-                    "expected", expected, "redirect", "/exam/p/" + result.slug() + "/result"));
-        } catch (IllegalArgumentException | IllegalStateException ex) {
-            return ResponseEntity.badRequest().body(Map.of("message", ex.getMessage()));
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                    .body(Map.of("status", "SUBMITTED", "saved", result.savedAnswers(), "answers", result.answers(),
+                            "redirect", "/exam/p/" + result.slug() + "/result"));
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.unprocessableEntity().cacheControl(CacheControl.noStore())
+                    .body(Map.of("status", "INVALID_SNAPSHOT", "message", ex.getMessage()));
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.status(403).cacheControl(CacheControl.noStore())
+                    .body(Map.of("status", "SESSION_REQUIRED", "message", ex.getMessage()));
         } catch (ObjectOptimisticLockingFailureException | org.springframework.dao.DataIntegrityViolationException conflict) {
-            // An autosave touched the paper at the same moment; the page retries this call.
-            return ResponseEntity.status(409).body(Map.of("message", "Answers are being saved. Retrying..."));
+            return ResponseEntity.status(409).cacheControl(CacheControl.noStore())
+                    .body(Map.of("status", "RETRY", "message", "Could not verify your answers yet. Please retry."));
         }
     }
 
     @PostMapping("/exam/session/{submissionId}/submit")
-    public String submitExam(@PathVariable Long submissionId, @RequestParam Map<String, String> parameters,
+    public String submitExam(@PathVariable Long submissionId, @RequestParam MultiValueMap<String, String> fields,
                              HttpSession session, RedirectAttributes redirect) {
         try {
-            // The page sends its final answers with the submit (answersSent=1), saving a request.
-            Map<Integer, Integer> answers = null;
-            Map<Integer, Integer> times = new java.util.LinkedHashMap<>();
-            if (parameters.containsKey("answersSent")) {
-                answers = new java.util.LinkedHashMap<>();
-                for (var entry : parameters.entrySet()) {
-                    String key = entry.getKey();
-                    String value = entry.getValue();
-                    if (key.matches("q\\d+") && value.matches("\\d{1,2}")) answers.put(Integer.parseInt(key.substring(1)), Integer.parseInt(value));
-                    else if (key.matches("t\\d+") && value.matches("\\d{1,6}")) times.put(Integer.parseInt(key.substring(1)), Integer.parseInt(value));
-                }
+            var result = finishSnapshot(submissionId, fields, session);
+            if (result.status() == McqStudentExamService.FinishStatus.SUBMITTED) {
+                return "redirect:/exam/p/" + result.slug() + "/result";
             }
-            // An autosave or a second submit click can update the same row at the same moment
-            // (optimistic lock conflict). Retrying in a fresh transaction either finishes the
-            // submit or finds the paper already submitted and just returns its slug.
-            String slug = null;
-            for (int attempt = 1; slug == null; attempt++) {
-                try {
-                    slug = studentExamService.submit(submissionId, savedDetails(session), answers, times);
-                } catch (ObjectOptimisticLockingFailureException conflict) {
-                    if (attempt >= 3) throw new IllegalStateException("Could not submit right now. Please press Submit again.");
-                }
-            }
-            return "redirect:/exam/p/" + slug + "/result";
+            redirect.addFlashAttribute("examError", finishMessage(result.status()));
         } catch (IllegalArgumentException | IllegalStateException ex) {
             redirect.addFlashAttribute("examError", ex.getMessage());
-            return "redirect:/exam/session/" + submissionId;
+        } catch (ObjectOptimisticLockingFailureException | org.springframework.dao.DataIntegrityViolationException conflict) {
+            redirect.addFlashAttribute("examError", "Could not verify your answers yet. Please retry.");
         }
+        return "redirect:/exam/session/" + submissionId;
+    }
+
+    private McqStudentExamService.SubmitResult finishSnapshot(Long submissionId, MultiValueMap<String, String> fields,
+                                                              HttpSession session) {
+        if (!List.of("1").equals(fields.get("snapshot"))) {
+            throw new IllegalArgumentException("Reload the exam to submit a complete answer snapshot.");
+        }
+        Map<Integer, Integer> answers = new LinkedHashMap<>();
+        Map<Integer, Integer> times = new LinkedHashMap<>();
+        fields.forEach((name, values) -> {
+            if (name.startsWith("q")) {
+                if (!name.matches("q[1-9]\\d{0,2}") || values.size() != 1
+                        || !values.getFirst().matches("\\d{0,2}")) {
+                    throw new IllegalArgumentException("Invalid or repeated answer in the final snapshot.");
+                }
+                var value = values.getFirst();
+                answers.put(Integer.parseInt(name.substring(1)), value.isEmpty() ? null : Integer.valueOf(value));
+            } else if (name.matches("t[1-9]\\d{0,2}") && values.size() == 1 && values.getFirst().matches("\\d{1,6}")) {
+                times.put(Integer.parseInt(name.substring(1)), Integer.valueOf(values.getFirst()));
+            }
+        });
+        return studentExamService.finish(submissionId, savedDetails(session), answers, times, -1);
+    }
+
+    private static String finishMessage(McqStudentExamService.FinishStatus status) {
+        return switch (status) {
+            case NEEDS_REVIEW -> "The final answers could not be confirmed. Keep this browser open and contact the teacher.";
+            case CONFLICT -> "This paper already has a different confirmed submission. Your local answers were kept.";
+            case CLOSED -> "The examination is closed. Your final answers were not confirmed.";
+            case SUBMITTED -> throw new IllegalArgumentException("A verified result does not have an error message.");
+        };
     }
 
     @GetMapping("/exam/p/{slug}/result")
