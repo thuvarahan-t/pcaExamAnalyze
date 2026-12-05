@@ -50,6 +50,7 @@ function loadSession({ responses, entries = [], storageAllowed = true, remaining
     sheet.addEventListener = (name, callback) => listeners.set('sheet-' + name, callback);
     form.addEventListener = (name, callback) => listeners.set('form-' + name, callback);
     Object.assign(form.querySelector('input[name="_csrf"]'), { name: '_csrf', value: 'prior' });
+    for (const button of buttons) elements.set(button.name + 'o' + button.value, button);
     elements.set('answerSheet', sheet);
     elements.set('submitForm', form);
     const storage = new Map(entries);
@@ -76,6 +77,7 @@ function loadSession({ responses, entries = [], storageAllowed = true, remaining
     const document = {
         body,
         getElementById(id) {
+            if (id.startsWith('paperPreview')) return null;
             if (!elements.has(id)) elements.set(id, element());
             return elements.get(id);
         },
