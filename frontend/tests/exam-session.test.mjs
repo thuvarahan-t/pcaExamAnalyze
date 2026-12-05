@@ -227,7 +227,7 @@ test('a refused answer does not stop other queued answers from being saved', asy
     const pending = { 1: { o: 2, v: 1 }, 3: { o: 1, v: 2 } };
     const session = loadSession({
         entries: [[queueKey, JSON.stringify(pending)]],
-        responses: [reply(422, {}), reply(200, {})]
+        responses: [reply(422, {}), reply(200, { saved: true })]
     });
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(session.requests.map(([, data]) => data.get('question')), ['1', '3']);
@@ -243,4 +243,16 @@ test('acknowledged local selections cannot replace newer server selections on re
     assert.equal(session.requests.length, 1);
     assert.equal(session.requests[0][1].get('q1'), '2');
     assert.equal(session.page.location.href, resultUrl);
+});
+
+test('an HTTP success without an autosave receipt keeps the answer queued', async () => {
+    const pending = { 1: { o: 2, v: 1 } };
+    const session = loadSession({
+        entries: [[queueKey, JSON.stringify(pending)]],
+        responses: [reply(200, {}), reply(200, { saved: true })]
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(JSON.parse(session.storage.get(queueKey)), pending);
+    await session.runTimer();
+    assert.deepEqual(JSON.parse(session.storage.get(queueKey)), {});
 });

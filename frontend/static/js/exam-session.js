@@ -176,7 +176,7 @@
 
   function answerRequest(data, mayRefresh) {
     if (csrf) data.set(csrf.name, csrf.value);
-    return fetch(endpoint + "/answer", {
+    return fetchJson(endpoint + "/answer", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: data.toString()
@@ -219,7 +219,9 @@
         flush();
         return;
       }
-      if (response.status !== 200) throw new Error("status " + response.status);
+      if (response.status !== 200 || response.json.saved !== true) {
+        throw new Error("The server did not confirm autosave");
+      }
       if (finalSnapshot) { flushing = false; return; }
       // Remove only if the student has not changed this question while the request was in flight.
       if (pending[question] && pending[question].v === entry.v) {
