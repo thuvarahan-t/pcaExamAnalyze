@@ -302,6 +302,13 @@ class SubmissionQueryRegressionTest {
             assertTrue(body.contains(registrationId), "page 2 should list " + registrationId);
         }
 
+        var detail = http.send(get(base + "/exam/admin/submissions/" + latestTie.getId()),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, detail.statusCode());
+        var detailPage = org.jsoup.Jsoup.parse(detail.body());
+        assertEquals("2 / 4", detailPage.selectFirst("dt:matchesOwn(^Answered$) + dd").text());
+        assertEquals(2, detailPage.select(".review-answer-sheet .review-option.selected").size());
+
         var csv = http.send(get(base + "/exam/admin/submissions/export.csv?examId=" + examA.getId()),
                 java.net.http.HttpResponse.BodyHandlers.ofString());
         assertEquals(200, csv.statusCode());

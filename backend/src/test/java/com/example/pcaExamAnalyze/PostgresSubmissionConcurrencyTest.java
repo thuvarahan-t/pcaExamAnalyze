@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class PostgresSubmissionConcurrencyTest {
     @Test
     @EnabledIfEnvironmentVariable(named = "PCA_TEST_POSTGRES_URL", matches = ".+")
-    void upsertClearFinishAndConcurrentRequestPreserveAllFiftyAnswers() throws Exception {
+    void exactSnapshotAndConcurrentAutosavePreserveSelectedAnswersAndExplicitBlank() throws Exception {
         String jdbcUrl = System.getenv("PCA_TEST_POSTGRES_URL");
         String username = System.getenv().getOrDefault("PCA_TEST_POSTGRES_USER", "pca");
         String password = System.getenv().getOrDefault("PCA_TEST_POSTGRES_PASSWORD", "pca");
@@ -74,6 +74,11 @@ class PostgresSubmissionConcurrencyTest {
             }
             assertTrue(writer.clear(id, 1));
             assertTrue(writer.save(id, 1, 1));
+            var snapshot = new LinkedHashMap<>(fifty);
+            snapshot.put(1, null);
+            snapshot.put(50, 2);
+            var expectedAnswers = new LinkedHashMap<>(snapshot);
+            expectedAnswers.remove(1);
             writer.saveTimes(id, Map.of(1, 12, 2, 8));
             writer.saveTimes(id, Map.of(1, 5));
             var held = new CountDownLatch(1);
@@ -85,26 +90,27 @@ class PostgresSubmissionConcurrencyTest {
                     held.countDown();
                     try { assertTrue(release.await(8, TimeUnit.SECONDS)); }
                     catch (InterruptedException ex) { Thread.currentThread().interrupt(); throw new RuntimeException(ex); }
-                    assertEquals(50, student.finish(id, details, fifty, Map.of(), 50).savedAnswers());
+                    assertEquals(49, student.finish(id, details, snapshot, Map.of(), 49).savedAnswers());
                 }));
                 assertTrue(held.await(5, TimeUnit.SECONDS));
                 var secondStarted = new CountDownLatch(1);
                 Future<Boolean> lateWriter = pool.submit(() -> {
                     secondStarted.countDown();
-                    return writer.save(id, 50, 2);
+                    return writer.save(id, 50, 3);
                 });
                 assertTrue(secondStarted.await(5, TimeUnit.SECONDS));
                 assertThrows(TimeoutException.class, () -> lateWriter.get(150, TimeUnit.MILLISECONDS));
                 release.countDown();
                 finalizer.get(15, TimeUnit.SECONDS);
                 assertFalse(lateWriter.get(15, TimeUnit.SECONDS));
-                assertEquals(50, student.finish(id, details, fifty, Map.of(), 50).savedAnswers());
+                assertEquals(49, student.finish(id, details, snapshot, Map.of(), 49).savedAnswers());
             } finally { release.countDown(); pool.shutdownNow(); }
             tx.executeWithoutResult(status -> {
                 var s = submissions.findStudentSessionById(id).orElseThrow();
                 assertEquals(McqSubmissionStatus.SUBMITTED, s.getStatus());
-                assertEquals(fifty, s.getAnswers());
-                assertEquals(50, s.getScore());
+                assertEquals(Boolean.TRUE, s.getFinalSnapshotVerified());
+                assertEquals(expectedAnswers, s.getAnswers());
+                assertEquals(48, s.getScore());
                 assertEquals(12, s.getQuestionTimes().get(1));
             });
         }

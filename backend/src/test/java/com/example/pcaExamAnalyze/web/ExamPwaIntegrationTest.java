@@ -5,6 +5,7 @@ import com.example.pcaExamAnalyze.domain.McqExam;
 import com.example.pcaExamAnalyze.domain.McqExamPublicationState;
 import com.example.pcaExamAnalyze.domain.McqSheetType;
 import com.example.pcaExamAnalyze.repo.McqExamRepository;
+import com.jayway.jsonpath.JsonPath;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.junit.jupiter.api.AfterAll;
@@ -24,6 +25,7 @@ import java.net.http.HttpResponse;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -96,11 +98,39 @@ class ExamPwaIntegrationTest {
             var page = assertPwaHead(get(browser, workspace));
             assertEquals(sheetType == McqSheetType.QUESTION_IMAGES, page.body().hasClass("step-body"));
             if (sheetType == McqSheetType.ANSWER_SHEET) {
-                var submitted = post(browser, workspace + "/submit", csrf(page), "answersSent=1&q1=1");
-                assertEquals(302, submitted.statusCode());
-                assertEquals("/exam/p/" + slug + "/result", location(submitted));
+                String token = csrf(page);
+                String finish = workspace + "/finish";
+                for (String invalid : List.of("q1=1", "snapshot=1", "snapshot=1&q1=1&q1=2", "snapshot=1&q1=9")) {
+                    var rejected = post(browser, finish, token, invalid);
+                    assertEquals(422, rejected.statusCode(), rejected.body());
+                    Map<String, Object> failure = JsonPath.read(rejected.body(), "$");
+                    assertEquals("INVALID_SNAPSHOT", failure.get("status"));
+                    assertFalse(failure.containsKey("redirect"));
+                }
+
+                var submitted = post(browser, finish, token, "snapshot=1&q1=1");
+                assertEquals(200, submitted.statusCode(), submitted.body());
+                Map<String, Object> receipt = JsonPath.read(submitted.body(), "$");
+                assertEquals("SUBMITTED", receipt.get("status"));
+                var acknowledgedAnswers = assertInstanceOf(Map.class, receipt.get("answers"));
+                assertEquals(1, acknowledgedAnswers.size());
+                assertEquals(1, assertInstanceOf(Number.class, acknowledgedAnswers.get("1")).intValue());
+                assertEquals("/exam/p/" + slug + "/result", receipt.get("redirect"));
+                var repeated = post(browser, finish, token, "snapshot=1&q1=1");
+                assertEquals(200, repeated.statusCode(), repeated.body());
+                assertEquals(receipt, JsonPath.<Map<String, Object>>read(repeated.body(), "$"));
+
+                var conflicting = post(browser, finish, token, "snapshot=1&q1=2");
+                assertEquals(409, conflicting.statusCode(), conflicting.body());
+                Map<String, Object> failure = JsonPath.read(conflicting.body(), "$");
+                assertEquals("CONFLICT", failure.get("status"));
+                assertFalse(failure.containsKey("redirect"));
                 classicSlug = slug;
                 classicSession = workspace;
+            } else {
+                var submitted = post(browser, workspace + "/submit", csrf(page), "snapshot=1&q1=");
+                assertEquals(302, submitted.statusCode(), submitted.body());
+                assertEquals("/exam/p/" + slug + "/result", location(submitted));
             }
         }
 

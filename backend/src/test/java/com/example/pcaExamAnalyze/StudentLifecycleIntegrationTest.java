@@ -155,7 +155,7 @@ class StudentLifecycleIntegrationTest {
         var exam = makeExam(true);
         var student = student("JOURNEY05");
         long id = service.startOrResume(exam.getSlug(), student).getId();
-        service.finish(id, student, Map.of(1,1), Map.of(), 1);
+        service.finish(id, student, snapshotWithOneAnswer(), Map.of(), 1);
         assertThrows(IllegalStateException.class, () -> service.workspace(id, student("STRANGER")));
         assertThrows(IllegalStateException.class, () -> service.resultBySubmission(id, "STRANGER", "200000000001"));
         assertThrows(IllegalStateException.class, () -> service.resultBySubmission(id, "JOURNEY05", "200000000002"));
@@ -164,7 +164,15 @@ class StudentLifecycleIntegrationTest {
         assertThrows(IllegalStateException.class, () -> service.result(exam.getSlug(), (ExamStudentDetailsForm) null));
     }
 
-    @Test void expiredWorkspaceGetsSafelyAutoSubmittedAndShowsNoEditableAnswers() {
+    private static Map<Integer, Integer> snapshotWithOneAnswer() {
+        Map<Integer, Integer> snapshot = new LinkedHashMap<>();
+        for (int question = 1; question <= 5; question++) {
+            snapshot.put(question, question == 1 ? 1 : null);
+        }
+        return snapshot;
+    }
+
+    @Test void expiredWorkspaceRequiresReviewAndShowsNoEditableAnswers() {
         var exam = makeExam(true);
         var student = student("JOURNEY06");
         long id = service.startOrResume(exam.getSlug(), student).getId();
@@ -173,10 +181,18 @@ class StudentLifecycleIntegrationTest {
             submissions.findById(id).orElseThrow().setStartedAt(Instant.now().minusSeconds(1000));
         });
         var workspace = service.workspace(id, student);
-        assertTrue(workspace.autoSubmitted());
-        assertEquals("SUBMITTED", workspace.status());
+        assertEquals("NEEDS_REVIEW", workspace.status());
         assertTrue(workspace.answers().isEmpty());
         assertFalse(service.autoSubmitOverdueById(id));
+        tx.executeWithoutResult(status -> {
+            var paper = submissions.findById(id).orElseThrow();
+            assertEquals(McqSubmissionStatus.IN_PROGRESS, paper.getStatus());
+            assertEquals(Boolean.FALSE, paper.getFinalSnapshotVerified());
+        });
+        var result = service.resultBySubmission(id, student.getRegistrationId(), student.getNic());
+        assertTrue(result.needsReview());
+        assertFalse(result.released());
+        assertNull(result.score());
     }
 
     @Test void normalAnswerSheetCannotExposePrivateQuestionImages() {
@@ -186,7 +202,7 @@ class StudentLifecycleIntegrationTest {
         assertTrue(service.questionImage(id, 1, student).isEmpty());
         assertTrue(service.questionImage(id, 50, student).isEmpty());
         assertThrows(IllegalStateException.class, () -> service.questionImage(id, 1, student("STRANGER")));
-        service.finish(id, student, Map.of(1,1), Map.of(), 1);
+        service.finish(id, student, snapshotWithOneAnswer(), Map.of(), 1);
         assertTrue(service.resultQuestionImage(id, 1, student.getRegistrationId(), student.getNic()).isEmpty());
         assertTrue(service.resultQuestionImage(id, 1, null, student.getNic()).isEmpty());
     }

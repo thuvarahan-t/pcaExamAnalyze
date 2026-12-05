@@ -95,6 +95,7 @@ class AnswerDurabilityConcurrencyTest {
         tx.executeWithoutResult(status -> {
             var submission = submissions.findStudentSessionById(id).orElseThrow();
             assertEquals(McqSubmissionStatus.SUBMITTED, submission.getStatus());
+            assertEquals(Boolean.TRUE, submission.getFinalSnapshotVerified());
             assertEquals(50, submission.getAnswers().size());
             assertEquals(allAnswers(), submission.getAnswers());
             assertEquals(50, submission.getScore());
@@ -192,14 +193,27 @@ class AnswerDurabilityConcurrencyTest {
             return ctx.getBean(McqExamRepository.class).save(e);
         });
         long overdueId = timedPaper(timedExam, "DUR-EXPIRED", Instant.now().minusSeconds(400));
+        long lateId = timedPaper(timedExam, "DUR-EXPIRED-NO-SWEEP", Instant.now().minusSeconds(400));
         long activeId = timedPaper(timedExam, "DUR-ACTIVE", Instant.now());
+        tx.executeWithoutResult(status ->
+                submissions.findById(overdueId).orElseThrow().getAnswers().put(1, 2));
         var candidates = service.overdueSubmissionIds(100);
         assertTrue(candidates.contains(overdueId));
         assertFalse(candidates.contains(activeId));
         assertTrue(service.autoSubmitOverdueById(overdueId));
         assertFalse(service.autoSubmitOverdueById(overdueId));
+        var retry = service.finish(overdueId, details("DUR-EXPIRED"), allAnswers(), Map.of(), 50);
+        assertEquals("NEEDS_REVIEW", retry.status().name());
+        var late = service.finish(lateId, details("DUR-EXPIRED-NO-SWEEP"), allAnswers(), Map.of(), 50);
+        assertEquals("NEEDS_REVIEW", late.status().name());
         tx.executeWithoutResult(status -> {
-            assertEquals(McqSubmissionStatus.SUBMITTED, submissions.findById(overdueId).orElseThrow().getStatus());
+            var overduePaper = submissions.findStudentSessionById(overdueId).orElseThrow();
+            assertEquals(McqSubmissionStatus.IN_PROGRESS, overduePaper.getStatus());
+            assertEquals(Boolean.FALSE, overduePaper.getFinalSnapshotVerified());
+            assertEquals(Map.of(1, 2), overduePaper.getAnswers(), "retain the partial paper for review");
+            var latePaper = submissions.findStudentSessionById(lateId).orElseThrow();
+            assertEquals(Boolean.FALSE, latePaper.getFinalSnapshotVerified());
+            assertTrue(latePaper.getAnswers().isEmpty());
             assertEquals(McqSubmissionStatus.IN_PROGRESS, submissions.findById(activeId).orElseThrow().getStatus());
         });
     }
@@ -223,17 +237,28 @@ class AnswerDurabilityConcurrencyTest {
         });
     }
 
-    @Test void confirmedClearIsNotResurrectedByFinalSubmit() {
-        long id = create("DUR-CLEAR");
+    @Test void explicitBlankRemovesStaleAutosaveAndExactSelectionReplacesWrongOption() {
+        String reg = "DUR-CLEAR";
+        long id = create(reg);
         assertTrue(writer.save(id, 1, 2));
-        assertTrue(writer.clear(id, 1));
-        assertTrue(writer.save(id, 2, 1));
-        var selected = Map.of(2, 1);
-        assertEquals(1, service.finish(id, details("DUR-CLEAR"), selected, Map.of(), 1).savedAnswers());
+        assertTrue(writer.save(id, 2, 2));
+        var snapshot = allAnswers();
+        snapshot.replaceAll((question, option) -> question == 2 ? 1 : null);
+
+        var first = service.finish(id, details(reg), snapshot, Map.of(), 1);
+        assertEquals("SUBMITTED", first.status().name());
+        assertEquals(1, first.savedAnswers());
+        assertEquals(snapshot, first.answers());
+        assertEquals(first, service.finish(id, details(reg), snapshot, Map.of(), 1));
+
+        var differentSelection = new LinkedHashMap<>(snapshot);
+        differentSelection.put(2, 2);
+        assertEquals("CONFLICT", service.finish(id, details(reg), differentSelection, Map.of(), 1).status().name());
+
         tx.executeWithoutResult(status -> {
             var paper = submissions.findStudentSessionById(id).orElseThrow();
-            assertFalse(paper.getAnswers().containsKey(1));
-            assertEquals(selected, paper.getAnswers());
+            assertEquals(Boolean.TRUE, paper.getFinalSnapshotVerified());
+            assertEquals(Map.of(2, 1), paper.getAnswers());
             assertEquals(49, paper.getUnansweredCount());
             assertEquals(1, paper.getScore());
         });
