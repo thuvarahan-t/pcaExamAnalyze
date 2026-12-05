@@ -43,6 +43,7 @@ function loadSession({ responses, entries = [], storageAllowed = true, remaining
     const form = element();
     const buttons = [
         { name: 'q1', value: '2', checked: true },
+        { name: 'q1', value: '3', checked: false },
         { name: 'q2', value: '2', checked: false },
         { name: 'q3', value: '1', checked: true }
     ];
@@ -57,6 +58,7 @@ function loadSession({ responses, entries = [], storageAllowed = true, remaining
     const requests = [];
     const timers = new Map();
     let nextTimer = 0;
+    let now = 10000;
     const page = {
         PcaDialog: { confirm: async () => true },
         location: { href: '/exam/session/17' },
@@ -81,12 +83,13 @@ function loadSession({ responses, entries = [], storageAllowed = true, remaining
             if (!elements.has(id)) elements.set(id, element());
             return elements.get(id);
         },
-        addEventListener() {},
+        visibilityState: 'visible',
+        addEventListener(name, callback) { listeners.set(name, callback); },
         querySelectorAll() { return []; },
         createElement: element
     };
     runInNewContext(source, {
-        document, window: page, localStorage, URLSearchParams,
+        document, window: page, localStorage, URLSearchParams, Date: { now: () => now },
         fetch: async (url, options) => {
             requests.push([url, new URLSearchParams(options.body)]);
             if (!responses.length) throw new Error('Unexpected request: ' + url);
@@ -100,6 +103,11 @@ function loadSession({ responses, entries = [], storageAllowed = true, remaining
         buttons, page, storage, requests, document,
         async submit() {
             listeners.get('form-submit')({ preventDefault() {} });
+            await settle();
+        },
+        async showAfter(milliseconds) {
+            now += milliseconds;
+            listeners.get('visibilitychange')();
             await settle();
         },
         async runTimer() {
@@ -175,8 +183,12 @@ test('can confirm while local storage is blocked', async () => {
 });
 
 test('the timer sends the same complete snapshot including unanswered questions', async () => {
-    const session = loadSession({ remaining: '0', responses: [accepted()] });
+    const session = loadSession({ remaining: '4', responses: [accepted()] });
+    await session.showAfter(120000);
+    assert.ok(session.storage.has(finalKey), 'the snapshot is frozen before the network delay');
+    session.buttons[0].checked = false;
     await session.runTimer();
+    assert.equal(session.requests[0][1].get('q1'), '2');
     assert.equal(session.requests[0][1].get('q2'), '');
     assert.equal(session.page.location.href, resultUrl);
 });
@@ -191,5 +203,44 @@ test('a rejected autosave preserves the pending answer while the page still perm
     assert.deepEqual(JSON.parse(session.storage.get(queueKey)), JSON.parse(existingPending));
     await session.submit();
     assert.equal(session.requests[1][1].get('q3'), '1');
+    assert.equal(session.page.location.href, resultUrl);
+});
+
+test('a stalled security-token refresh times out so verification can retry', async () => {
+    const session = loadSession({ responses: [
+        reply(403, {}), new Promise(() => {}), reply(403, {}),
+        reply(200, { parameterName: '_csrf', token: 'current' }), accepted()
+    ] });
+    await session.submit();
+    await session.runTimer();
+    assert.equal(session.page.location.href, '/exam/session/17');
+    assert.ok(session.storage.has(finalKey));
+
+    await session.runTimer();
+    assert.equal(session.page.location.href, resultUrl);
+    assert.deepEqual(session.requests.map(([url]) => url.split('/').at(-1)), [
+        'finish', 'csrf', 'finish', 'csrf', 'finish'
+    ]);
+});
+
+test('a refused answer does not stop other queued answers from being saved', async () => {
+    const pending = { 1: { o: 2, v: 1 }, 3: { o: 1, v: 2 } };
+    const session = loadSession({
+        entries: [[queueKey, JSON.stringify(pending)]],
+        responses: [reply(422, {}), reply(200, {})]
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(session.requests.map(([, data]) => data.get('question')), ['1', '3']);
+    assert.deepEqual(JSON.parse(session.storage.get(queueKey)), { 1: pending[1] });
+});
+
+test('acknowledged local selections cannot replace newer server selections on reload', async () => {
+    const session = loadSession({
+        entries: [[draftKey, '{"1":3,"3":1}'], [queueKey, '{}']],
+        responses: [accepted()]
+    });
+    await session.submit();
+    assert.equal(session.requests.length, 1);
+    assert.equal(session.requests[0][1].get('q1'), '2');
     assert.equal(session.page.location.href, resultUrl);
 });
