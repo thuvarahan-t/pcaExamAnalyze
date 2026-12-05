@@ -1,0 +1,25 @@
+name: Isolated PCA capacity check
+
+on:
+  push:
+    branches:
+      - capacity/render-free-20261205
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the production image with a 512 MiB memory cap and 0.1 CPU
+        run: bash docs/load-testing/capacity-ci.sh
+      - name: Save synthetic staging measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pca-capacity-measurements
+          path: ${{ runner.temp }}/pca-capacity
+          if-no-files-found: warn
